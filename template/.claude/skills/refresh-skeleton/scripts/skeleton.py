@@ -12,10 +12,10 @@ Engines:
 
 Large repos: when the whole map does not fit in --max-chars, skeleton.md becomes an index (entry
 points, directory overview, one line per area) and each area's symbols go to their own file in a
-part folder named after the output (skeleton.md -> skeleton/, focused.md -> focused/), split
+part folder named after the output (skeleton.md -> skeleton/, focused.md -> focused/, map.txt -> map.txt.parts/), split
 further while an area is still too big. Links to every part file are budgeted first; entry points
 that do not fit go to <part folder>/entry-points.md. Nothing is silently dropped. Cleanup only
-removes files this same output wrote earlier (listed in <part folder>/.skeleton-files).
+removes files this same output wrote earlier (listed in <part folder>/.skeleton-files-<output name>.list).
 
 Usage: python3 skeleton.py [REPO_ROOT] [--out PATH] [--max-chars N] [--include DIR ...]
                            [--engine auto|regex|tree-sitter]
@@ -537,14 +537,16 @@ def build(root, max_chars, includes, engine_name, part_dir="skeleton", taken=())
 
 
 # ---------------------------------------------------------------- output files
-MANIFEST = ".skeleton-files"   # in the part folder: the files this output wrote, so cleanup touches only those
+# In the part folder, one manifest per output (".skeleton-files-skeleton.md.list"): the files that output wrote,
+# so its cleanup touches only those, even if another output ever shares the folder.
+MANIFEST_PREFIX = ".skeleton-files-"
 
 
 class Names:
     """Hands out unique part-file names (case-insensitive, so they are also unique on macOS and Windows)."""
 
     def __init__(self, taken=()):
-        self.used = {t.lower() for t in taken} | {MANIFEST.lower()}
+        self.used = {t.lower() for t in taken}
 
     def claim(self, base):
         base = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-.") or "root"
@@ -782,15 +784,23 @@ def split_areas(per_file, max_chars, stamp, names):
 
 
 def part_dir_for(out):
-    """Each output gets its own part folder: .ai/context/skeleton.md -> .ai/context/skeleton/."""
-    stem, ext = os.path.splitext(os.path.basename(out))
-    return os.path.join(os.path.dirname(out), stem if ext else stem + ".parts")
+    """Each output gets its own part folder, keyed by its full file name: skeleton.md -> skeleton/,
+    map.txt -> map.txt.parts/, map -> map.parts/. Only .md outputs drop the extension, so map.md and
+    map.txt never share a folder."""
+    base = os.path.basename(out)
+    stem, ext = os.path.splitext(base)
+    return os.path.join(os.path.dirname(out), stem if ext.lower() == ".md" else base + ".parts")
 
 
-def read_manifest(part_dir):
+def manifest_path(part_dir, out):
+    return os.path.join(part_dir, MANIFEST_PREFIX + os.path.basename(out) + ".list")
+
+
+def read_manifest(part_dir, out):
     try:
-        with open(os.path.join(part_dir, MANIFEST), encoding="utf-8") as fh:
-            return [ln.strip() for ln in fh if ln.strip() and "/" not in ln and "\\" not in ln]
+        with open(manifest_path(part_dir, out), encoding="utf-8") as fh:
+            return [ln.strip() for ln in fh if ln.strip() and "/" not in ln and "\\" not in ln
+                    and not ln.startswith(".")]
     except OSError:
         return []
 
@@ -806,7 +816,7 @@ def main():
     root = os.path.abspath(a.root)
     out = os.path.abspath(a.out or os.path.join(root, ".ai", "context", "skeleton.md"))
     part_dir = part_dir_for(out)
-    ours = set(read_manifest(part_dir))
+    ours = set(read_manifest(part_dir, out))
     # files in the part folder that this output did not write (notes, another tool's files) are never touched
     foreign = [f for f in os.listdir(part_dir) if f not in ours] if os.path.isdir(part_dir) else []
     files, nfiles, nentries, mode, engines = build(root, a.max_chars, [i.strip("./") for i in a.include],
@@ -823,11 +833,11 @@ def main():
         for name, text in parts.items():
             with open(os.path.join(part_dir, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
-        with open(os.path.join(part_dir, MANIFEST), "w", encoding="utf-8") as fh:
+        with open(manifest_path(part_dir, out), "w", encoding="utf-8") as fh:
             fh.write("".join(n + "\n" for n in sorted(parts)))
     elif ours:
         try:
-            os.remove(os.path.join(part_dir, MANIFEST))
+            os.remove(manifest_path(part_dir, out))
         except OSError:
             pass
     if os.path.isdir(part_dir) and not os.listdir(part_dir):

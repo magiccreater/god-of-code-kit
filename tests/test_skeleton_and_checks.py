@@ -187,7 +187,26 @@ class TestReviewRegressions(unittest.TestCase):
         # once everything fits in one file, only the files this output wrote are removed
         r.skeleton("--max-chars", "10000000")
         self.assertEqual(self.part_files(), ["notes.md"])
-        self.assertFalse(os.path.exists(os.path.join(r.root, ".ai", "context", "skeleton", ".skeleton-files")))
+        self.assertFalse(os.path.exists(os.path.join(r.root, ".ai", "context", "skeleton",
+                                                     ".skeleton-files-skeleton.md.list")))
+
+    def test_outputs_with_the_same_stem_keep_their_own_parts(self):
+        r = self.repo
+        self.big_repo()
+        md = os.path.join(r.root, "map.md")
+        txt = os.path.join(r.root, "map.txt")
+        r.skeleton("--max-chars", "12000", "--out", md)
+        links = re.findall(r"→ map/(\S+\.md)", r.read("map.md"))
+        self.assertTrue(links)
+        r.skeleton("--max-chars", "10000000", "--out", txt)   # small: fits in one file
+        r.skeleton("--max-chars", "12000", "--out", txt)      # large: parts of its own
+        for link in links:  # every part map.md links to is still there
+            self.assertTrue(os.path.exists(os.path.join(r.root, "map", link)), link)
+        self.assertIn("→ map.txt.parts/", r.read("map.txt"))
+        r.skeleton("--max-chars", "10000000", "--out", txt)
+        self.assertFalse(os.path.exists(os.path.join(r.root, "map.txt.parts")))
+        for link in links:
+            self.assertTrue(os.path.exists(os.path.join(r.root, "map", link)), link)
 
     def test_area_names_that_collide_get_distinct_files(self):
         r = self.repo
@@ -296,6 +315,17 @@ class TestSuggestChecks(unittest.TestCase):
         r.write("pnpm-lock.yaml", "")
         # lint is run by name, test by running its own command; only the type check is left
         self.assertEqual(self.found(), ["composer ci:check", "pnpm run typecheck"])
+
+    def test_printed_or_quoted_commands_do_not_count_as_runs(self):
+        r = self.repo
+        r.write("composer.json", json.dumps({"scripts": {"ci:check": [
+            "echo npm test", "echo 'npm run lint'", "phpunit"]}}))
+        r.write("package.json", json.dumps({"scripts": {"lint": "eslint .", "test": "vitest run"}}))
+        self.assertEqual(self.found(), ["composer ci:check", "npm run lint", "npm run test"])
+        # real invocations, including after && and an env prefix, still count
+        r.write("composer.json", json.dumps({"scripts": {"ci:check": [
+            "phpunit && CI=1 npm run lint", "cross-env NODE_ENV=test npx vitest run --coverage"]}}))
+        self.assertEqual(self.found(), ["composer ci:check"])
 
     def test_nothing_found(self):
         self.repo.write("README.md", "hi\n")

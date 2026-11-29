@@ -529,7 +529,10 @@ def judge(cfg, asked, data):
 AGGREGATE_SCRIPTS = ("ci:check", "ci", "check", "verify", "validate")
 NPM_PLACEHOLDER_TEST = re.compile(r"no test specified", re.I)
 # "npm run lint", "npm test", "pnpm lint", "yarn run types:check", "bun run test" -> the script name
-JS_SCRIPT_CALL = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?(?:--\S+\s+)*([\w:.@/-]+)")
+# A command segment that runs a package script: "npm run lint", "npm test", "pnpm lint", "yarn run x".
+# Anchored to the start of a segment, so "echo npm test" or "grep npm run lint" does not count.
+JS_SCRIPT_CALL = re.compile(r"^(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?(?:--?\S+\s+)*([\w:.@/-]+)")
+ENV_PREFIX = re.compile(r"^(?:(?:env\s+)?(?:[A-Za-z_]\w*=\S*\s+)+|cross-env\s+(?:[A-Za-z_]\w*=\S*\s+)*)")
 JS_BUILTINS = {"install", "ci", "i", "add", "exec", "x", "dlx", "npx", "audit", "publish", "update", "outdated"}
 COMPOSER_BUILTIN_REFS = {"php", "composer", "putenv"}
 
@@ -552,19 +555,57 @@ def composer_commands(scripts, name, seen=None):
     return cmds
 
 
+def command_segments(cmd):
+    """The commands a shell line runs, split on && || ; | and with leading VAR=value / cross-env removed.
+    Quoted text stays inside its segment, so it is never mistaken for a command."""
+    segs, cur, quote = [], [], None
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote:
+            if c == quote:
+                quote = None
+            cur.append(c)
+        elif c in "'\"":
+            quote = c
+            cur.append(c)
+        elif cmd.startswith("&&", i) or cmd.startswith("||", i):
+            segs.append("".join(cur))
+            cur = []
+            i += 1
+        elif c in ";|":
+            segs.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    segs.append("".join(cur))
+    out = []
+    for seg in segs:
+        seg = seg.strip().lstrip("(").strip()
+        seg = ENV_PREFIX.sub("", seg).strip()
+        if seg:
+            out.append(seg)
+    return out
+
+
 def js_scripts_called(commands, package_scripts):
-    """Which package.json scripts these shell commands run (by name, or by running the script's own command)."""
+    """Which package.json scripts these commands actually run: a segment that invokes the script through the
+    package manager, or that runs the script's own command (or npx + it). Mentions inside other commands
+    (echo npm test, a quoted string) do not count."""
     called = set()
     for cmd in commands:
-        for m in JS_SCRIPT_CALL.finditer(cmd):
-            name = m.group(1)
-            if name == "t":
-                name = "test"
-            if name not in JS_BUILTINS:
-                called.add(name)
-        for name, body in package_scripts.items():
-            if isinstance(body, str) and body.strip() and body.strip() in cmd:
-                called.add(name)
+        for seg in command_segments(cmd):
+            m = JS_SCRIPT_CALL.match(seg)
+            if m:
+                name = "test" if m.group(1) == "t" else m.group(1)
+                if name not in JS_BUILTINS:
+                    called.add(name)
+            plain = re.sub(r"^(?:npx|pnpx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn\s+exec)\s+", "", seg)
+            for name, body in package_scripts.items():
+                body = body.strip() if isinstance(body, str) else ""
+                if body and (plain == body or plain.startswith(body + " ")):
+                    called.add(name)
     return called
 
 
