@@ -528,7 +528,44 @@ def judge(cfg, asked, data):
 # --------------------------------------------------------------------------- checks
 AGGREGATE_SCRIPTS = ("ci:check", "ci", "check", "verify", "validate")
 NPM_PLACEHOLDER_TEST = re.compile(r"no test specified", re.I)
-JS_RUNNER = re.compile(r"\b(npm|pnpm|yarn|bun)\b")
+# "npm run lint", "npm test", "pnpm lint", "yarn run types:check", "bun run test" -> the script name
+JS_SCRIPT_CALL = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?(?:--\S+\s+)*([\w:.@/-]+)")
+JS_BUILTINS = {"install", "ci", "i", "add", "exec", "x", "dlx", "npx", "audit", "publish", "update", "outdated"}
+COMPOSER_BUILTIN_REFS = {"php", "composer", "putenv"}
+
+
+def composer_commands(scripts, name, seen=None):
+    """The shell commands composer runs for script `name`, following "@other-script" references."""
+    seen = set() if seen is None else seen
+    if name in seen or name not in scripts:
+        return []
+    seen.add(name)
+    body = scripts[name]
+    cmds = []
+    for cmd in (body if isinstance(body, list) else [body]):
+        cmd = str(cmd).strip()
+        m = re.match(r"@([\w:.-]+)(.*)$", cmd)
+        if m and m.group(1) not in COMPOSER_BUILTIN_REFS:
+            cmds += composer_commands(scripts, m.group(1), seen)
+        elif not (m is None and "\\" in cmd and "::" in cmd):  # skip PHP callbacks like Foo\\Bar::run
+            cmds.append(cmd)
+    return cmds
+
+
+def js_scripts_called(commands, package_scripts):
+    """Which package.json scripts these shell commands run (by name, or by running the script's own command)."""
+    called = set()
+    for cmd in commands:
+        for m in JS_SCRIPT_CALL.finditer(cmd):
+            name = m.group(1)
+            if name == "t":
+                name = "test"
+            if name not in JS_BUILTINS:
+                called.add(name)
+        for name, body in package_scripts.items():
+            if isinstance(body, str) and body.strip() and body.strip() in cmd:
+                called.add(name)
+    return called
 
 
 def _read_json(path):
@@ -550,7 +587,9 @@ def detect_checks(root):
     Prefers one script that already runs everything (composer ci:check, npm run ci, make check), so the
     gate runs what CI runs. Never invents commands: each one comes from a file in the repo."""
     out = []
-    covers_js = False
+    package = _read_json(os.path.join(root, "package.json"))
+    js_scripts = (package or {}).get("scripts") or {}
+    js_covered = set()  # package.json scripts the chosen composer script already runs
     composer = _read_json(os.path.join(root, "composer.json"))
     if composer is not None:
         scripts = composer.get("scripts") or {}
@@ -561,10 +600,7 @@ def detect_checks(root):
         why_sail = " through Sail (the app runs in Docker)" if sail else ""
         chosen = next((n for n in AGGREGATE_SCRIPTS + ("test",) if n in scripts), None)
         if chosen:
-            covers_js = bool(JS_RUNNER.search(json.dumps(scripts[chosen])))
-            # one level of "@other-script" references, as composer runs them
-            for ref in re.findall(r'"@([\w:.-]+)"', json.dumps(scripts[chosen])):
-                covers_js = covers_js or bool(JS_RUNNER.search(json.dumps(scripts.get(ref, ""))))
+            js_covered = js_scripts_called(composer_commands(scripts, chosen), js_scripts)
             out.append(("%scomposer %s" % (prefix, chosen), "composer.json script '%s'%s" % (chosen, why_sail)))
         elif _exists(root, "artisan") and ("pestphp/pest" in dev or "phpunit/phpunit" in dev):
             out.append(("%sphp artisan test" % prefix, "Laravel test runner%s" % why_sail))
@@ -572,22 +608,23 @@ def detect_checks(root):
             out.append(("%svendor/bin/pest" % prefix, "Pest in composer.json"))
         elif "phpunit/phpunit" in dev:
             out.append(("%svendor/bin/phpunit" % prefix, "PHPUnit in composer.json"))
-    package = _read_json(os.path.join(root, "package.json"))
-    if package is not None and not covers_js:
-        scripts = package.get("scripts") or {}
+    if package is not None:
         pm = ("pnpm" if _exists(root, "pnpm-lock.yaml") else "yarn" if _exists(root, "yarn.lock")
               else "bun" if _exists(root, "bun.lockb", "bun.lock") else "npm")
 
         def run(name):
             return "%s %s" % (pm, name) if pm == "yarn" else "%s run %s" % (pm, name)
 
-        chosen = next((n for n in AGGREGATE_SCRIPTS if n in scripts), None)
-        if chosen:
+        chosen = next((n for n in AGGREGATE_SCRIPTS if n in js_scripts), None)
+        if chosen and chosen not in js_covered:
+            # an aggregate covers the separate scripts, unless composer runs only some of them
             out.append((run(chosen), "package.json script '%s'" % chosen))
-        else:
+        elif not chosen:
             for group in (("lint:check", "lint"), ("typecheck", "type-check", "types:check", "tsc"), ("test",)):
-                name = next((n for n in group if n in scripts), None)
-                if name and not (name == "test" and NPM_PLACEHOLDER_TEST.search(str(scripts[name]))):
+                if any(n in js_covered for n in group):
+                    continue  # composer already runs this kind of check
+                name = next((n for n in group if n in js_scripts), None)
+                if name and not (name == "test" and NPM_PLACEHOLDER_TEST.search(str(js_scripts[name]))):
                     out.append((run(name), "package.json script '%s'" % name))
     if not out:
         try:

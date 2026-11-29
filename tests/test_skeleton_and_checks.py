@@ -4,6 +4,7 @@ decision_gate.py suggest-checks.
   python3 -m unittest -v tests/test_skeleton_and_checks.py
 """
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -86,7 +87,9 @@ class TestEntryPoints(unittest.TestCase):
         lines = [ln for ln in entries.splitlines() if ln.startswith("- ")]
         self.assertTrue(lines[0].startswith("- ROUTE GET /page0"))
         self.assertEqual(sum(1 for ln in lines if ln.startswith("- ROUTE")), 300)
-        self.assertIn("not listed: 50 COMMAND", entries)
+        self.assertIn("50 more entry points (50 COMMAND): the full list is in skeleton/entry-points.md", entries)
+        full = r.read(".ai/context/skeleton/entry-points.md")
+        self.assertEqual(sum(1 for ln in full.splitlines() if ln.startswith("- COMMAND")), 450)
 
 
 class TestLargeRepo(unittest.TestCase):
@@ -109,9 +112,10 @@ class TestLargeRepo(unittest.TestCase):
         self.assertIn("area files", out)
         index = r.read(".ai/context/skeleton.md")
         self.assertIn("## Symbols by area", index)
+        self.assertNotIn("top-level only", index)  # packed areas stay within the limit with members
         self.assertLessEqual(len(index), 12000)
         area_dir = os.path.join(r.root, ".ai", "context", "skeleton")
-        files = sorted(os.listdir(area_dir))
+        files = sorted(f for f in os.listdir(area_dir) if f.endswith(".md"))
         allmaps = "".join(r.read(".ai/context/skeleton/" + f) for f in files)
         for cls in ("Models39", "Billing44", "Teams0", "Controllers29", "Enums12", "Tiny1"):
             self.assertIn("class %s " % cls, allmaps)
@@ -143,6 +147,82 @@ class TestLargeRepo(unittest.TestCase):
         self.assertIn("class Models39 ", r.read(".ai/context/skeleton.md"))
 
 
+class TestReviewRegressions(unittest.TestCase):
+    """The four problems found in review of d683ba9."""
+
+    def setUp(self):
+        self.repo = Repo()
+
+    def tearDown(self):
+        self.repo.close()
+
+    def part_files(self, folder=".ai/context/skeleton"):
+        d = os.path.join(self.repo.root, folder)
+        return sorted(f for f in os.listdir(d) if f.endswith(".md")) if os.path.isdir(d) else []
+
+    def big_repo(self, n=60):
+        for area in ("Models", "Billing", "Teams"):
+            for i in range(n):
+                self.repo.write("app/%s/%s%d.php" % (area, area, i), php_class("%s%d" % (area, i), methods=6))
+
+    def test_focused_map_never_deletes_other_files(self):
+        r = self.repo
+        self.big_repo()
+        r.skeleton("--max-chars", "12000")
+        main_parts = self.part_files()
+        self.assertTrue(main_parts)
+        r.write(".ai/context/skeleton/notes.md", "my handwritten notes\n")
+        r.write(".ai/context/focused/notes.md", "more notes\n")
+        r.skeleton("--max-chars", "12000", "--include", "app", "--out",
+                   os.path.join(r.root, ".ai", "context", "focused.md"))
+        self.assertEqual(r.read(".ai/context/skeleton/notes.md"), "my handwritten notes\n")
+        self.assertEqual(r.read(".ai/context/focused/notes.md"), "more notes\n")
+        self.assertEqual(self.part_files(), sorted(main_parts + ["notes.md"]))  # main index's areas intact
+        focused = r.read(".ai/context/focused.md")
+        self.assertIn("focused/", focused)
+        self.assertNotIn("skeleton/", focused.split("## Symbols by area", 1)[-1])
+        # regenerating the main map keeps the notes too, and never reuses their name
+        r.skeleton("--max-chars", "12000")
+        self.assertEqual(r.read(".ai/context/skeleton/notes.md"), "my handwritten notes\n")
+        # once everything fits in one file, only the files this output wrote are removed
+        r.skeleton("--max-chars", "10000000")
+        self.assertEqual(self.part_files(), ["notes.md"])
+        self.assertFalse(os.path.exists(os.path.join(r.root, ".ai", "context", "skeleton", ".skeleton-files")))
+
+    def test_area_names_that_collide_get_distinct_files(self):
+        r = self.repo
+        for folder, cls in (("p/a-b", "One"), ("p-a/b", "Two"), ("p-a-b-2", "Three"), ("notes", "Four")):
+            for i in range(25):
+                r.write("%s/%s%d.php" % (folder, cls, i), php_class("%s%d" % (cls, i), methods=6))
+        r.write(".ai/context/skeleton/notes.md", "keep\n")
+        r.skeleton("--max-chars", "9000")
+        index = r.read(".ai/context/skeleton.md")
+        links = re.findall(r"→ skeleton/(\S+\.md)", index)
+        self.assertEqual(len(links), len(set(l.lower() for l in links)), links)
+        self.assertNotIn("notes.md", links)
+        self.assertEqual(r.read(".ai/context/skeleton/notes.md"), "keep\n")
+        everything = "".join(r.read(".ai/context/skeleton/" + l) for l in links)
+        for cls in ("One24", "Two24", "Three24", "Four24"):
+            self.assertIn("class %s " % cls, everything)
+
+    def test_long_route_list_never_hides_the_area_index(self):
+        r = self.repo
+        self.big_repo(80)
+        r.write("routes/web.php", "<?php\n" + "".join(
+            "Route::get('/a/very/long/route/path/number/%d', [SomeLongControllerName::class, 'show'])"
+            "->name('route.%d');\n" % (i, i) for i in range(1000)))
+        r.skeleton()  # default 60,000 characters
+        index = r.read(".ai/context/skeleton.md")
+        self.assertLessEqual(len(index), 60000)
+        self.assertIn("## Symbols by area", index)
+        for f in self.part_files():
+            if f != "entry-points.md":
+                self.assertIn("skeleton/" + f, index)
+        self.assertIn("the full list is in skeleton/entry-points.md", index)
+        full = r.read(".ai/context/skeleton/entry-points.md")
+        self.assertEqual(sum(1 for ln in full.splitlines() if ln.startswith("- ROUTE")), 1000)
+
+
 class TestSuggestChecks(unittest.TestCase):
     def setUp(self):
         self.repo = Repo()
@@ -161,7 +241,8 @@ class TestSuggestChecks(unittest.TestCase):
         r.write("compose.yaml", "services: {}\n")
         r.write("artisan", "")
         r.write("package.json", json.dumps({"scripts": {"lint:check": "eslint .", "test": "vitest"}}))
-        self.assertEqual(self.found(), ["vendor/bin/sail composer ci:check"])
+        # composer runs the JS lint but not the JS tests, so those are still suggested
+        self.assertEqual(self.found(), ["vendor/bin/sail composer ci:check", "npm run test"])
 
     def test_composer_test_plus_js_scripts(self):
         r = self.repo
@@ -197,6 +278,24 @@ class TestSuggestChecks(unittest.TestCase):
         os.remove(os.path.join(r.root, "pyproject.toml"))
         r.write("tests/test_x.py", "")
         self.assertEqual(self.found(), ["python3 -m unittest discover -s tests"])
+
+    def test_composer_running_only_lint_keeps_js_tests(self):
+        r = self.repo
+        r.write("composer.json", json.dumps({"scripts": {"ci:check": ["npm run lint", "phpunit"]}}))
+        r.write("package.json", json.dumps({"scripts": {"lint": "eslint .", "typecheck": "vue-tsc --noEmit",
+                                                        "test": "vitest run"}}))
+        self.assertEqual(self.found(), ["composer ci:check", "npm run typecheck", "npm run test"])
+
+    def test_composer_references_and_callbacks_are_followed(self):
+        r = self.repo
+        r.write("composer.json", json.dumps({"scripts": {
+            "ci:check": ["Composer\\Config::disableProcessTimeout", "@js", "@php artisan test"],
+            "js": ["pnpm lint", "npx vitest run"]}}))
+        r.write("package.json", json.dumps({"scripts": {"lint": "eslint .", "test": "vitest run",
+                                                        "typecheck": "tsc"}}))
+        r.write("pnpm-lock.yaml", "")
+        # lint is run by name, test by running its own command; only the type check is left
+        self.assertEqual(self.found(), ["composer ci:check", "pnpm run typecheck"])
 
     def test_nothing_found(self):
         self.repo.write("README.md", "hi\n")

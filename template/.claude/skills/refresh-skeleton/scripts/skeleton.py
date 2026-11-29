@@ -11,9 +11,11 @@ Engines:
   auto        tree-sitter per language when available, regex otherwise (default)
 
 Large repos: when the whole map does not fit in --max-chars, skeleton.md becomes an index (entry
-points, directory overview, one line per area) and each area's symbols go to their own file under
-.ai/context/skeleton/ (e.g. skeleton/app-Models.md), split further while an area is still too big.
-Nothing is silently dropped: grep the index, then open only the area you need.
+points, directory overview, one line per area) and each area's symbols go to their own file in a
+part folder named after the output (skeleton.md -> skeleton/, focused.md -> focused/), split
+further while an area is still too big. Links to every part file are budgeted first; entry points
+that do not fit go to <part folder>/entry-points.md. Nothing is silently dropped. Cleanup only
+removes files this same output wrote earlier (listed in <part folder>/.skeleton-files).
 
 Usage: python3 skeleton.py [REPO_ROOT] [--out PATH] [--max-chars N] [--include DIR ...]
                            [--engine auto|regex|tree-sitter]
@@ -454,7 +456,7 @@ class TreeSitterEngine:
 
 
 # ---------------------------------------------------------------- build
-def build(root, max_chars, includes, engine_name):
+def build(root, max_chars, includes, engine_name, part_dir="skeleton", taken=()):
     files = list_files(root, includes)
     head = run_git(root, "rev-parse", "--short", "HEAD").strip() or "none"
     ts_engine = None
@@ -528,31 +530,38 @@ def build(root, max_chars, includes, engine_name):
         "you need. Search this file with grep instead of reading it whole. Regex results are approximate.",
         "",
     ]
-    ent = ["## Entry points", ""] + (render_entries(entries) or ["- (none detected)"]) + [""]
-    ov = ["## Directory overview (code files)", ""] + [f"- {d}: {n}" for d, n in sorted(dir_counts.items())] + [""]
-    base = header + ent + ov
-
-    body = render_symbols(per_file, True)
-    if len("\n".join(base + body)) <= max_chars:
-        return {None: "\n".join(base + body)}, len(per_file), len(entries), "full", engines
-
-    # Too big for one file: skeleton.md is the index, symbols go to one file per area.
-    areas = split_areas(per_file, max_chars, stamp)
-    index = ["## Symbols by area", "",
-             "The full map did not fit in one file. Each area below has its own file next to this one",
-             "(classes, functions and methods with line numbers). grep the area file you need.", ""]
-    for name, rel_out, nfiles, _text, mode in areas:
-        index.append(f"- {name or '.'}: {nfiles} files → {rel_out}{' (' + mode + ')' if mode != 'full' else ''}")
-    index.append("")
-    text = "\n".join(base + index)
-    if len(text) > max_chars:  # entry points alone are huge: keep the index readable
-        text = text[:max_chars].rsplit("\n- ", 1)[0] + "\n\n… index truncated to fit --max-chars.\n"
-    files = {None: text}
-    for _name, rel_out, _n, area_text, _m in areas:
-        files[rel_out] = area_text
-    split_modes = {m for *_x, m in areas}
-    mode = f"index + {len(areas)} area files" + (" (some areas top-level only)" if split_modes - {"full"} else "")
+    overview = [f"- {d}: {n}" for d, n in sorted(dir_counts.items())]
+    files, mode = plan_outputs(header, order_entries(entries), overview, per_file, max_chars, stamp,
+                               part_dir, Names(taken))
     return files, len(per_file), len(entries), mode, engines
+
+
+# ---------------------------------------------------------------- output files
+MANIFEST = ".skeleton-files"   # in the part folder: the files this output wrote, so cleanup touches only those
+
+
+class Names:
+    """Hands out unique part-file names (case-insensitive, so they are also unique on macOS and Windows)."""
+
+    def __init__(self, taken=()):
+        self.used = {t.lower() for t in taken} | {MANIFEST.lower()}
+
+    def claim(self, base):
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-.") or "root"
+        name, i = base + ".md", 1
+        while name.lower() in self.used:
+            i += 1
+            name = "%s-%d.md" % (base, i)
+        self.used.add(name.lower())
+        return name
+
+
+def text_len(lines):
+    return len("\n".join(lines)) + 1
+
+
+def section(title, lines):
+    return [f"## {title}", ""] + lines + [""]
 
 
 def entry_kind(e):
@@ -562,25 +571,118 @@ def entry_kind(e):
     return "OTHER"
 
 
-def render_entries(entries):
-    """Routes first (up to MAX_ROUTES), then other kinds in ENTRY_ORDER, MAX_ENTRIES in total besides routes."""
-    by_kind = collections.OrderedDict((k, []) for k in ENTRY_ORDER + ["OTHER"])
+def order_entries(entries):
+    """Most useful kinds first (routes, pages, schedules, commands, jobs ...), original order within a kind."""
+    rank = {k: i for i, k in enumerate(ENTRY_ORDER + ["OTHER"])}
+    return sorted(entries, key=lambda e: rank[entry_kind(e)])
+
+
+def cap_entries(entries):
+    """The entry lines shown inline: up to MAX_ROUTES routes, then MAX_ENTRIES of everything else."""
+    shown, left, hidden = [], MAX_ENTRIES, collections.Counter()
+    routes = 0
     for e in entries:
-        by_kind[entry_kind(e)].append(e)
-    out, left, hidden = [], MAX_ENTRIES, collections.Counter()
-    for kind, items in by_kind.items():
-        if kind == "ROUTE":
-            keep = items[:MAX_ROUTES]
+        kind = entry_kind(e)
+        if kind == "ROUTE" and routes < MAX_ROUTES:
+            routes += 1
+            shown.append(e)
+        elif kind != "ROUTE" and left > 0:
+            left -= 1
+            shown.append(e)
         else:
-            keep = items[:max(left, 0)]
-            left -= len(keep)
-        out += [f"- {e}" for e in keep]
-        if len(items) > len(keep):
-            hidden[kind] = len(items) - len(keep)
-    if hidden:
-        out.append("- … not listed: " + ", ".join(f"{n} {k}" for k, n in hidden.items()) +
-                   " (run with --include <dir> to map them)")
+            hidden[kind] += 1
+    return shown, hidden
+
+
+def fit_lines(lines, budget):
+    """The longest prefix of lines that fits in budget characters."""
+    out, used = [], 0
+    for ln in lines:
+        if used + len(ln) + 1 > budget:
+            break
+        out.append(ln)
+        used += len(ln) + 1
     return out
+
+
+def describe_hidden(hidden):
+    return ", ".join(f"{n} {k}" for k, n in hidden.most_common())
+
+
+def part_doc(title, stamp, lines):
+    return "\n".join([f"# Code skeleton: {title}", "", stamp,
+                      "Part of the code skeleton next to this folder. Line numbers point to definitions; read",
+                      "only the ranges you need.", ""] + lines) + "\n"
+
+
+def plan_outputs(header, entries, overview, per_file, max_chars, stamp, part_dir, names):
+    """Decide what goes into the main file and what goes into part files.
+
+    Returns ({None: main text, "<part file>": text, ...}, mode). The main file always links to every part
+    file, and the links are budgeted before entry points, so a long route list can never push them out."""
+    files = {}
+    entry_file = names.claim("entry-points")
+    full_entries = ["- " + e for e in entries] or ["- (none detected)"]
+
+    def entry_section(budget):
+        shown, hidden = cap_entries(entries)
+        lines = ["- " + e for e in shown] or ["- (none detected)"]
+        if not hidden and text_len(section("Entry points", lines)) <= budget:
+            return section("Entry points", lines), False
+        link = f"- … {len(entries) - len(shown)} more entry points ({describe_hidden(hidden)}): the full list is in " \
+               f"{part_dir}/{entry_file}" if hidden else f"- … the full list is in {part_dir}/{entry_file}"
+        room = budget - text_len(section("Entry points", [link])) - 200
+        kept = fit_lines(lines, max(room, 0))
+        if len(kept) < len(lines):
+            hidden_now = collections.Counter(entry_kind(e[2:]) for e in lines[len(kept):]) + hidden
+            link = f"- … {len(entries) - len(kept)} more entry points ({describe_hidden(hidden_now)}): " \
+                   f"the full list is in {part_dir}/{entry_file}"
+        return section("Entry points", kept + [link]), True
+
+    # 1. Everything in one file, when it fits with every entry point it can show (only the MAX_* caps
+    #    may hide some, and those go to the entry-points file). Squeezing routes out to make the symbols
+    #    fit is worse than splitting the symbols into area files.
+    symbols = render_symbols(per_file, True)
+    shown, hidden = cap_entries(entries)
+    ent_lines = ["- " + e for e in shown] or ["- (none detected)"]
+    if hidden:
+        ent_lines.append(f"- … {len(entries) - len(shown)} more entry points ({describe_hidden(hidden)}): "
+                         f"the full list is in {part_dir}/{entry_file}")
+    main = header + section("Entry points", ent_lines) + section("Directory overview (code files)", overview) + \
+        symbols
+    if text_len(main) <= max_chars:
+        if hidden:
+            files[entry_file] = part_doc("all entry points", stamp, full_entries)
+        files[None] = "\n".join(main) + "\n"
+        return files, "full" + (" + entry-points file" if hidden else "")
+
+    # 2. Index + one file per area. The area links are reserved first.
+    areas = split_areas(per_file, max_chars, stamp, names)
+    area_lines = [f"- {name or '.'}: {n} files → {part_dir}/{fname}{' (' + m + ')' if m != 'full' else ''}"
+                  for name, fname, n, _t, m in areas]
+    for _name, fname, _n, text, _m in areas:
+        files[fname] = text
+    intro = ["The full map did not fit in one file. Each area below has its own file in " + part_dir + "/",
+             "(classes, functions and methods with line numbers). grep the area file you need.", ""]
+    idx = section("Symbols by area", intro + area_lines)
+    if text_len(header) + text_len(idx) > max_chars * 0.6:
+        areas_file = names.claim("areas")
+        files[areas_file] = part_doc("areas", stamp, intro + area_lines)
+        idx = section("Symbols by area", [f"{len(areas)} areas: the list with links is in {part_dir}/{areas_file}."])
+    budget = max_chars - text_len(header) - text_len(idx)
+    ov = section("Directory overview (code files)", overview)
+    if text_len(ov) > budget * 0.25:
+        ov_file = names.claim("overview")
+        files[ov_file] = part_doc("directory overview", stamp, overview)
+        ov = section("Directory overview (code files)", [f"{len(overview)} folders: see {part_dir}/{ov_file}."])
+    ent, overflow = entry_section(budget - text_len(ov))
+    if overflow:
+        files[entry_file] = part_doc("all entry points", stamp, full_entries)
+    files[None] = "\n".join(header + ent + ov + idx) + "\n"
+    mode = f"index + {len(areas)} area files" + (" + entry-points file" if overflow else "")
+    if any(m != "full" for *_x, m in areas):
+        mode += " (some areas top-level only)"
+    return files, mode
 
 
 def render_symbols(per_file, include_members):
@@ -603,11 +705,6 @@ def area_key(rel, depth):
     return "/".join(parts[:depth])
 
 
-def area_file(name):
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name or "root").strip("-") or "root"
-    return f"skeleton/{safe}.md"
-
-
 def area_rank(name):
     m = AREA_PRIORITY.search(name or "")
     return AREA_ORDER.index(m.group(2).lower()) if m else len(AREA_ORDER)
@@ -615,14 +712,14 @@ def area_rank(name):
 
 def area_text(title, items, stamp, include_members):
     head = [f"# Code skeleton: {title}", "", stamp,
-            "Part of .ai/context/skeleton.md (see its entry points and area index). Line numbers point to",
-            "definitions; read only the ranges you need.", ""]
-    return "\n".join(head + render_symbols(items, include_members))
+            "Part of the code skeleton next to this folder (see its entry points and area index). Line",
+            "numbers point to definitions; read only the ranges you need.", ""]
+    return "\n".join(head + render_symbols(items, include_members)) + "\n"
 
 
 def group_areas(per_file, max_chars, stamp, depth=2, max_depth=5):
-    """[(name, items)] whose full symbol map fits in max_chars where possible. An area that is too big
-    is split one folder deeper; small sibling folders are then packed back together."""
+    """[(name, items, parent)] whose full symbol map fits in max_chars where possible. An area that is too
+    big is split one folder deeper; small sibling folders are then packed back together."""
     groups = collections.OrderedDict()
     for item in per_file:
         groups.setdefault(area_key(item[0], depth), []).append(item)
@@ -632,7 +729,7 @@ def group_areas(per_file, max_chars, stamp, depth=2, max_depth=5):
         if too_big and depth < max_depth and len({area_key(i[0], depth + 1) for i in items}) > 1:
             out += pack(group_areas(items, max_chars, stamp, depth + 1, max_depth), name, max_chars, stamp)
         else:
-            out.append((name, items))
+            out.append((name, items, None))
     return out
 
 
@@ -640,29 +737,37 @@ def pack(children, parent, max_chars, stamp):
     """Merge consecutive small child areas into files of up to max_chars ('app/Actions (Abstracts … Goals)')."""
     out, batch = [], []
 
+    def title(group):
+        first, last = (b[0][len(parent):].strip("/") or "." for b in (group[0], group[-1]))
+        return f"{parent} ({first} … {last})"
+
     def flush():
         if not batch:
             return
         if len(batch) == 1:
             out.append(batch[0])
         else:
-            first, last = (b[0][len(parent):].strip("/") or "." for b in (batch[0], batch[-1]))
-            out.append((f"{parent} ({first} … {last})", [i for b in batch for i in b[1]]))
+            out.append((title(batch), [i for b in batch for i in b[1]], parent))
         batch.clear()
 
-    for name, items in children:
-        candidate = [i for b in batch for i in b[1]] + items
-        if batch and len(area_text(parent, candidate, stamp, True)) > max_chars:
+    for child in children:
+        group = batch + [child]
+        candidate = [i for b in group for i in b[1]]
+        # measure with the title the packed file will really have, so it never ends up over the limit
+        if batch and len(area_text(title(group), candidate, stamp, True)) > max_chars:
             flush()
-        batch.append((name, items))
+        batch.append(child)
     flush()
     return out
 
 
-def split_areas(per_file, max_chars, stamp):
-    """Returns [(area, relative output path, file count, text, mode)], most useful areas first."""
-    out, used_names = [], collections.Counter()
-    for name, items in group_areas(per_file, max_chars, stamp):
+def split_areas(per_file, max_chars, stamp, names):
+    """Returns [(area, part file name, file count, text, mode)], most useful areas first. Each file name is
+    claimed from `names`, so no two areas (or an area and another part file) can share a file."""
+    grouped = group_areas(per_file, max_chars, stamp)
+    grouped.sort(key=lambda a: (area_rank(a[0]), a[0]))
+    out = []
+    for name, items, parent in grouped:
         title = name or "(repository root)"
         text, mode = area_text(title, items, stamp, True), "full"
         if len(text) > max_chars:
@@ -671,13 +776,23 @@ def split_areas(per_file, max_chars, stamp):
                 text = text[:max_chars].rsplit("\n### ", 1)[0] + \
                     "\n\n… truncated. Run skeleton.py --include <dir> for this folder.\n"
                 mode = "top-level only, truncated"
-        rel_out = area_file(name.split(" (")[0] if " (" in name else name)
-        used_names[rel_out] += 1
-        if " (" in name or used_names[rel_out] > 1:
-            rel_out = rel_out[:-3] + "-%d.md" % used_names[rel_out]
-        out.append((name, rel_out, len(items), text, mode))
-    out.sort(key=lambda a: (area_rank(a[0]), a[0]))
+        fname = names.claim((parent + "-part") if parent is not None else (name or "root"))
+        out.append((name, fname, len(items), text, mode))
     return out
+
+
+def part_dir_for(out):
+    """Each output gets its own part folder: .ai/context/skeleton.md -> .ai/context/skeleton/."""
+    stem, ext = os.path.splitext(os.path.basename(out))
+    return os.path.join(os.path.dirname(out), stem if ext else stem + ".parts")
+
+
+def read_manifest(part_dir):
+    try:
+        with open(os.path.join(part_dir, MANIFEST), encoding="utf-8") as fh:
+            return [ln.strip() for ln in fh if ln.strip() and "/" not in ln and "\\" not in ln]
+    except OSError:
+        return []
 
 
 def main():
@@ -689,26 +804,39 @@ def main():
     ap.add_argument("--engine", choices=["auto", "regex", "tree-sitter"], default="auto")
     a = ap.parse_args()
     root = os.path.abspath(a.root)
-    out = a.out or os.path.join(root, ".ai", "context", "skeleton.md")
+    out = os.path.abspath(a.out or os.path.join(root, ".ai", "context", "skeleton.md"))
+    part_dir = part_dir_for(out)
+    ours = set(read_manifest(part_dir))
+    # files in the part folder that this output did not write (notes, another tool's files) are never touched
+    foreign = [f for f in os.listdir(part_dir) if f not in ours] if os.path.isdir(part_dir) else []
     files, nfiles, nentries, mode, engines = build(root, a.max_chars, [i.strip("./") for i in a.include],
-                                                   a.engine)
-    out_dir = os.path.dirname(out)
-    os.makedirs(out_dir, exist_ok=True)
-    area_dir = os.path.join(out_dir, "skeleton")
-    if os.path.isdir(area_dir):  # area files from an earlier run: regenerated below or no longer needed
-        for f in os.listdir(area_dir):
-            if f.endswith(".md"):
-                os.remove(os.path.join(area_dir, f))
-    for rel_out, text in files.items():
-        path = out if rel_out is None else os.path.join(out_dir, rel_out)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-    if os.path.isdir(area_dir) and not os.listdir(area_dir):
-        os.rmdir(area_dir)
+                                                   a.engine, os.path.basename(part_dir), foreign)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    parts = {k: v for k, v in files.items() if k is not None}
+    for f in ours - set(parts):  # parts from an earlier run of this same output that are no longer needed
+        try:
+            os.remove(os.path.join(part_dir, f))
+        except OSError:
+            pass
+    if parts:
+        os.makedirs(part_dir, exist_ok=True)
+        for name, text in parts.items():
+            with open(os.path.join(part_dir, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        with open(os.path.join(part_dir, MANIFEST), "w", encoding="utf-8") as fh:
+            fh.write("".join(n + "\n" for n in sorted(parts)))
+    elif ours:
+        try:
+            os.remove(os.path.join(part_dir, MANIFEST))
+        except OSError:
+            pass
+    if os.path.isdir(part_dir) and not os.listdir(part_dir):
+        os.rmdir(part_dir)
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(files[None])
     total = sum(len(t) for t in files.values())
     print(f"Wrote {os.path.relpath(out, root)}"
-          f"{' + %d area files in %s' % (len(files) - 1, os.path.relpath(area_dir, root)) if len(files) > 1 else ''}: "
+          f"{' + %d part files in %s' % (len(parts), os.path.relpath(part_dir, root)) if parts else ''}: "
           f"{nfiles} files, {nentries} entry points, {total:,} chars, mode: {mode}, engine: {engines}")
 
 
