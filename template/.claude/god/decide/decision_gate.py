@@ -5,6 +5,8 @@ asked only after the project's deterministic checks have passed.
   decision_gate.py check [--goal TEXT] [--base REF] [--skip-checks] [--json]
   decision_gate.py verify [--json]            is the latest receipt still bound to the current code?
   decision_gate.py status                     mode, provider, reachability, latest receipt
+  decision_gate.py suggest-checks [--write]   find the repo's own test/lint/type commands; --write saves
+                                              them to .ai/decision-gate.json when it has no checks yet
   decision_gate.py calibrate --data FILE      measure the model on labelled past diffs (JSONL)
 
 Rules it enforces:
@@ -524,6 +526,97 @@ def judge(cfg, asked, data):
 
 
 # --------------------------------------------------------------------------- checks
+AGGREGATE_SCRIPTS = ("ci:check", "ci", "check", "verify", "validate")
+NPM_PLACEHOLDER_TEST = re.compile(r"no test specified", re.I)
+JS_RUNNER = re.compile(r"\b(npm|pnpm|yarn|bun)\b")
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _exists(root, *names):
+    return any(os.path.exists(os.path.join(root, n)) for n in names)
+
+
+def detect_checks(root):
+    """Suggest deterministic checks from the repo's own scripts: [(command, why)], most complete first.
+
+    Prefers one script that already runs everything (composer ci:check, npm run ci, make check), so the
+    gate runs what CI runs. Never invents commands: each one comes from a file in the repo."""
+    out = []
+    covers_js = False
+    composer = _read_json(os.path.join(root, "composer.json"))
+    if composer is not None:
+        scripts = composer.get("scripts") or {}
+        dev = dict(composer.get("require-dev") or {}, **(composer.get("require") or {}))
+        sail = "laravel/sail" in dev and _exists(root, "compose.yaml", "compose.yml", "docker-compose.yml",
+                                                     "docker-compose.yaml")
+        prefix = "vendor/bin/sail " if sail else ""
+        why_sail = " through Sail (the app runs in Docker)" if sail else ""
+        chosen = next((n for n in AGGREGATE_SCRIPTS + ("test",) if n in scripts), None)
+        if chosen:
+            covers_js = bool(JS_RUNNER.search(json.dumps(scripts[chosen])))
+            # one level of "@other-script" references, as composer runs them
+            for ref in re.findall(r'"@([\w:.-]+)"', json.dumps(scripts[chosen])):
+                covers_js = covers_js or bool(JS_RUNNER.search(json.dumps(scripts.get(ref, ""))))
+            out.append(("%scomposer %s" % (prefix, chosen), "composer.json script '%s'%s" % (chosen, why_sail)))
+        elif _exists(root, "artisan") and ("pestphp/pest" in dev or "phpunit/phpunit" in dev):
+            out.append(("%sphp artisan test" % prefix, "Laravel test runner%s" % why_sail))
+        elif "pestphp/pest" in dev:
+            out.append(("%svendor/bin/pest" % prefix, "Pest in composer.json"))
+        elif "phpunit/phpunit" in dev:
+            out.append(("%svendor/bin/phpunit" % prefix, "PHPUnit in composer.json"))
+    package = _read_json(os.path.join(root, "package.json"))
+    if package is not None and not covers_js:
+        scripts = package.get("scripts") or {}
+        pm = ("pnpm" if _exists(root, "pnpm-lock.yaml") else "yarn" if _exists(root, "yarn.lock")
+              else "bun" if _exists(root, "bun.lockb", "bun.lock") else "npm")
+
+        def run(name):
+            return "%s %s" % (pm, name) if pm == "yarn" else "%s run %s" % (pm, name)
+
+        chosen = next((n for n in AGGREGATE_SCRIPTS if n in scripts), None)
+        if chosen:
+            out.append((run(chosen), "package.json script '%s'" % chosen))
+        else:
+            for group in (("lint:check", "lint"), ("typecheck", "type-check", "types:check", "tsc"), ("test",)):
+                name = next((n for n in group if n in scripts), None)
+                if name and not (name == "test" and NPM_PLACEHOLDER_TEST.search(str(scripts[name]))):
+                    out.append((run(name), "package.json script '%s'" % name))
+    if not out:
+        try:
+            with open(os.path.join(root, "Makefile"), encoding="utf-8", errors="ignore") as fh:
+                targets = set(re.findall(r"^([\w.-]+)\s*:(?!=)", fh.read(), re.M))
+        except OSError:
+            targets = set()
+        target = next((t for t in ("check", "ci", "test") if t in targets), None)
+        if target:
+            out.append(("make %s" % target, "Makefile target '%s'" % target))
+    if not out and _exists(root, "go.mod"):
+        out.append(("go test ./...", "go.mod"))
+    if not out and _exists(root, "Cargo.toml"):
+        out.append(("cargo test -q", "Cargo.toml"))
+    if not out and _exists(root, "pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini", "tests"):
+        uses_pytest = _exists(root, "pytest.ini", "conftest.py", "tests/conftest.py")
+        for name in ("pyproject.toml", "setup.cfg", "tox.ini"):
+            try:
+                with open(os.path.join(root, name), encoding="utf-8", errors="ignore") as fh:
+                    uses_pytest = uses_pytest or "pytest" in fh.read()
+            except OSError:
+                pass
+        if uses_pytest:
+            out.append(("python3 -m pytest -q -x", "pytest configured"))
+        elif os.path.isdir(os.path.join(root, "tests")):
+            out.append(("python3 -m unittest discover -s tests", "unittest tests in tests/"))
+    return out
+
+
 def run_checks(root, cfg):
     out = []
     for cmd in cfg.get("checks") or []:
@@ -684,7 +777,10 @@ def gate_check(root, goal_arg=None, base_arg=None, skip_checks=False, *,
     if skip_checks:
         caps.append("checks were skipped (--skip-checks)")
     elif not cfg.get("checks"):
-        caps.append("no deterministic checks are configured in .ai/decision-gate.json")
+        found = detect_checks(root)
+        caps.append("no deterministic checks are configured in .ai/decision-gate.json" +
+                    (" (this repo has: %s; run decision_gate.py suggest-checks --write)" %
+                     ", ".join(c for c, _ in found) if found else ""))
     else:
         receipt["checks"] = run_checks(root, cfg)
         failed = [c for c in receipt["checks"] if c["exit"] != 0]
@@ -813,7 +909,13 @@ def cmd_status(args):
                                          not prov.get("allow_remote_in_private_repo") else ""))
     key_env = prov.get("api_key_env")
     print("API key: %s" % ("set in $%s" % key_env if key_env and os.environ.get(key_env) else "not set"))
-    print("Checks: %s" % (", ".join(cfg["checks"]) if cfg["checks"] else "none configured"))
+    if cfg["checks"]:
+        print("Checks: %s" % ", ".join(cfg["checks"]))
+    else:
+        found = detect_checks(root)
+        print("Checks: none configured%s" % (
+            " (found: %s; save with: decision_gate.py suggest-checks --write)" % ", ".join(c for c, _ in found)
+            if found else ""))
     try:
         urllib.request.urlopen(urllib.request.Request(prov["url"], method="GET"), timeout=3)
         print("Server: reachable")
@@ -902,6 +1004,40 @@ def cmd_calibrate(args):
     return 0
 
 
+def cmd_suggest_checks(args):
+    root = find_root()
+    found = detect_checks(root)
+    cfg_path = os.path.join(root, CONFIG_REL)
+    raw = _read_json(cfg_path)
+    if args.json:
+        print(json.dumps({"checks": [{"cmd": c, "why": w} for c, w in found],
+                          "configured": (raw or {}).get("checks") or []}, indent=2))
+    elif not found:
+        print("No test, lint or type-check commands found (composer.json, package.json, Makefile, go.mod, "
+              "Cargo.toml, pyproject.toml). Add them to \"checks\" in %s by hand." % CONFIG_REL)
+    else:
+        print("Checks this repo already has:")
+        for c, w in found:
+            print("  %s   (%s)" % (c, w))
+    if not args.write:
+        return 0
+    if raw is None:
+        raise GateError("%s is missing or not valid JSON; run the kit installer first" % CONFIG_REL)
+    if raw.get("checks"):
+        print("Not written: %s already has checks (%s). Edit them by hand." % (CONFIG_REL, ", ".join(raw["checks"])))
+        return 0
+    if not found:
+        return 1
+    raw["checks"] = [c for c, _ in found]
+    tmp = cfg_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(raw, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, cfg_path)
+    print("Saved to %s. Run them once yourself to make sure they pass on a clean checkout." % CONFIG_REL)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="decision_gate.py", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd")
@@ -913,10 +1049,14 @@ def main(argv=None):
     v = sub.add_parser("verify", help="is the latest receipt still fresh?")
     v.add_argument("--json", action="store_true")
     sub.add_parser("status", help="configuration, server reachability, latest receipt")
+    sc = sub.add_parser("suggest-checks", help="find this repo's own test/lint/type commands")
+    sc.add_argument("--write", action="store_true", help="save them when .ai/decision-gate.json has no checks yet")
+    sc.add_argument("--json", action="store_true")
     k = sub.add_parser("calibrate", help="measure the model on labelled diffs (JSONL)")
     k.add_argument("--data", required=True)
     args = ap.parse_args(argv)
-    handlers = {"check": cmd_check, "verify": cmd_verify, "status": cmd_status, "calibrate": cmd_calibrate}
+    handlers = {"check": cmd_check, "verify": cmd_verify, "status": cmd_status, "calibrate": cmd_calibrate,
+                "suggest-checks": cmd_suggest_checks}
     if args.cmd not in handlers:
         ap.print_help()
         return 2

@@ -118,6 +118,22 @@ PYEOF
   say note ".ai/decision-gate.json marked private: remote decision models are refused in this repo"
 fi
 
+# 4c. Decision gate: point out the checks this repo already has (saved only when you ask).
+if [ -f "$REPO/.ai/decision-gate.json" ]; then
+  FOUND="$(cd "$REPO" && "$PY" - "$REPO/.claude/god/decide" <<'PYEOF' 2>/dev/null
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import decision_gate as g
+cfg = json.load(open(".ai/decision-gate.json", encoding="utf-8"))
+if not cfg.get("checks"):
+    print(", ".join(c for c, _ in g.detect_checks(".")))
+PYEOF
+)" || FOUND=""
+  if [ -n "$FOUND" ]; then
+    say checks "found: $FOUND (save with: $PY .claude/god/decide/decision_gate.py suggest-checks --write)"
+  fi
+fi
+
 # 5. Git ignore rules.
 if git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1; then
   if [ "$MODE" = private ]; then

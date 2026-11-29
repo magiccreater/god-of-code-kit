@@ -49,6 +49,7 @@ See the [governance low-level design](pr-governance-lld.md). Start with determin
 
 ## Done
 
+- [x] T-029 · Map large repos without dropping symbols, and find each repo's own checks · template/.claude/skills/refresh-skeleton and decision_gate.py · On the Nubos starter kit (2,607 files) the skeleton keeps every class and method in an index plus 42 area files, lists 355 routes instead of 206, and tags 15 notification classes instead of 71 folder-name matches. `suggest-checks` finds `vendor/bin/sail composer ci:check` there. Verified by tests/test_skeleton_and_checks.py.
 - [x] T-016 · Route public coding requests through Sydney LiteLLM and Laya · Live signed WSL request streamed a reply through the free fallback and CloudWatch verified the server-side Laya invocation. WSL tests cover selection using the score and separate provider permissions.
 
 - [x] T-013 · Replace Codex CLI with the kit's Python worker · WSL supervisor · A native worker edited and verified a synthetic file over two live Sydney free-auto turns, then produced a patch that applied cleanly. The WSL tests also cover both gateway protocols with synthetic responses.

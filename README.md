@@ -36,7 +36,8 @@ GEMINI.md            → tells Gemini/Antigravity to read the same rules; defaul
   memory/decisions.md  decision log (ADRs)
   memory/questions.md  open questions for you
   context/map.md       where things live + entry points (JIT exploration, pattern 4)
-  context/skeleton.md  generated symbol/route map with line numbers (skeletonization, pattern 1)
+  context/skeleton.md  generated symbol/route map with line numbers (skeletonization, pattern 1);
+                       in large repos an index, with one file per area in context/skeleton/
   context/flows/       one file per traced business flow
   review/              review packets + Gemini findings (gitignored)
 .claude/
@@ -157,7 +158,7 @@ python .claude/god/decide/decision_gate.py verify   # does the latest receipt st
 
 | Rule | What it means |
 |---|---|
-| Checks first | Commands in `checks` run in order; if one fails the verdict is `not_ready` and the model is never asked. No checks configured → never `ready`. |
+| Checks first | Commands in `checks` run in order; if one fails the verdict is `not_ready` and the model is never asked. No checks configured → never `ready`. `decision_gate.py suggest-checks` finds the commands the repo already has (a `composer ci:check`, `npm run ci` or `make check` that runs everything, else the separate lint/type/test scripts; Sail projects run through `vendor/bin/sail`); `--write` saves them when `checks` is empty. The installer prints what it found. |
 | Unsure = not ready | Abstention, several plausible answers, confidence below `min_confidence`, timeout, malformed or non-finite output, an unexpected model, or a truncated diff → `needs_review` / `unavailable`. |
 | Modes | `off` does nothing. `advisory` reports and never blocks. `required`: anything but `ready` exits 1, and the hook **denies** `git push` / `gh pr create` without a fresh `ready` receipt. |
 | Receipts | `.ai/review/receipts/` (gitignored). Bound to base commit + exact diff (incl. untracked files) + config + reported model. Any change → stale. Committing the same content keeps it fresh; editing `.ai/` doesn't count. |

@@ -20,6 +20,6 @@ Agents read `rules.md` first, then `memory/state.md` and `tasks.md`.
 | `memory/decisions.md` | Decision log (lightweight ADRs) | Persistent memory |
 | `memory/questions.md` | Open questions for the human, with answers once resolved | Persistent memory |
 | `context/map.md` | Where things live, entry points, links to traced flows | Just-in-time exploration (pattern 4) |
-| `context/skeleton.md` | Generated symbol + entry-point map with line numbers | Skeletonization (pattern 1) |
+| `context/skeleton.md` | Generated symbol + entry-point map with line numbers (large repos: index + `context/skeleton/<area>.md`) | Skeletonization (pattern 1) |
 | `context/flows/*.md` | One file per traced business flow | Business logic tracing |
 | `review/` | Review packets, second-opinion findings, gate receipts, readiness records (can be gitignored) | Cross-model review |
