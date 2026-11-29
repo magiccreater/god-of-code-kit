@@ -29,7 +29,7 @@ installer updates them); put project-specific rules in section 0 or below the ki
 Order of lookup, cheapest first:
 1. `.ai/context/map.md` → where things live, entry points, flows already traced.
 2. `.ai/context/flows/*.md` and `.ai/lld.md` → already-documented behaviour.
-3. `.ai/context/skeleton.md` → classes / functions / routes with line numbers.
+3. `.ai/context/skeleton.md` → classes / functions / routes with line numbers (large repos: an index, with one file per area in `.ai/context/skeleton/`; grep that folder).
 4. `grep` / `glob` for the exact symbol → read only the line range you need.
 5. Read a whole file only when you will edit most of it.
 

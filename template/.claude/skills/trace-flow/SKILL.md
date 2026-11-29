@@ -8,7 +8,7 @@ effort: high
 Flow to trace: $ARGUMENTS
 
 1. **Check existing knowledge** — look in `.ai/context/map.md` and `.ai/context/flows/`. If the flow is documented, verify it against current code (spot-check the cited lines) and update instead of rewriting.
-2. **Find the entry point** — grep `.ai/context/skeleton.md` for routes/commands/jobs matching the flow; confirm in code. If several candidates exist and the choice matters, ask.
+2. **Find the entry point** — grep `.ai/context/skeleton.md` (and `.ai/context/skeleton/` in large repos) for routes/commands/jobs matching the flow; confirm in code. If several candidates exist and the choice matters, ask.
 3. **Follow the calls depth-first**, reading only the relevant line ranges. For each hop note `file:line`. Stop descending into framework/library internals; note them as boundaries.
 4. **Capture**, with sources for every item:
    - Trigger and inputs (who/what starts it, payload, auth)
