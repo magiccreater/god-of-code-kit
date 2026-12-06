@@ -208,6 +208,31 @@ class TestReviewRegressions(unittest.TestCase):
         for link in links:
             self.assertTrue(os.path.exists(os.path.join(r.root, "map", link)), link)
 
+    def test_split_reaches_packages_below_a_shared_directory(self):
+        r = self.repo
+        for i in range(30):
+            r.write(f"src/main/java/pkg{i}/Example{i}.java",
+                    f"public class Example{i} {{\n"
+                    f"    public void method{i}() {{}}\n"
+                    "}\n")
+        r.skeleton("--max-chars", "1300", "--engine", "regex")
+        all_parts = "".join(r.read(".ai/context/skeleton/" + f) for f in self.part_files())
+        for i in range(30):
+            self.assertIn(f"method{i}()", all_parts)
+        self.assertNotIn("top-level only", r.read(".ai/context/skeleton.md"))
+
+    def test_preserves_preexisting_empty_part_directory(self):
+        r = self.repo
+        os.mkdir(os.path.join(r.root, "map"))
+        out = os.path.join(r.root, "map.md")
+        r.skeleton("--out", out)
+        self.assertTrue(os.path.isdir(os.path.join(r.root, "map")))
+        self.big_repo()
+        r.skeleton("--out", out, "--max-chars", "12000")
+        self.assertTrue(self.part_files("map"))
+        r.skeleton("--out", out, "--max-chars", "10000000")
+        self.assertEqual(os.listdir(os.path.join(r.root, "map")), [])
+
     def test_area_names_that_collide_get_distinct_files(self):
         r = self.repo
         for folder, cls in (("p/a-b", "One"), ("p-a/b", "Two"), ("p-a-b-2", "Three"), ("notes", "Four")):
@@ -296,6 +321,14 @@ class TestSuggestChecks(unittest.TestCase):
         self.assertEqual(self.found(), ["python3 -m pytest -q -x"])
         os.remove(os.path.join(r.root, "pyproject.toml"))
         r.write("tests/test_x.py", "")
+        self.assertEqual(self.found(), ["python3 -m unittest discover -s tests"])
+
+    def test_unittest_requires_a_discoverable_python_module(self):
+        self.repo.write("tests/test_api.sh", "#!/bin/sh\nexit 1\n")
+        self.repo.write("tests/test-sample.py", "raise AssertionError")
+        self.repo.write("tests/unit/test_example.py", "import unittest")
+        self.assertEqual(self.found(), [])
+        self.repo.write("tests/unit/__init__.py", "")
         self.assertEqual(self.found(), ["python3 -m unittest discover -s tests"])
 
     def test_composer_running_only_lint_keeps_js_tests(self):

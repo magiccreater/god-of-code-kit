@@ -622,6 +622,16 @@ def _exists(root, *names):
     return any(os.path.exists(os.path.join(root, n)) for n in names)
 
 
+def has_unittest_modules(root):
+    """Look for Python test modules in directories supported by unittest discovery."""
+    for directory, subdirs, files in os.walk(os.path.join(root, "tests")):
+        if any(re.fullmatch(r"test\w*\.py", name) for name in files):
+            return True
+        subdirs[:] = [name for name in subdirs if name.isidentifier()
+                      and os.path.isfile(os.path.join(directory, name, "__init__.py"))]
+    return False
+
+
 def detect_checks(root):
     """Suggest deterministic checks from the repo's own scripts: [(command, why)], most complete first.
 
@@ -690,7 +700,7 @@ def detect_checks(root):
                 pass
         if uses_pytest:
             out.append(("python3 -m pytest -q -x", "pytest configured"))
-        elif os.path.isdir(os.path.join(root, "tests")):
+        elif has_unittest_modules(root):
             out.append(("python3 -m unittest discover -s tests", "unittest tests in tests/"))
     return out
 

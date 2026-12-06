@@ -10,6 +10,7 @@ a978e78c1f80da95f86b7cc683d54afc6571aa250ce1e3b2c7f498db0c7d4f52  .claude/agents
 9ddb55942722975ca955bc984257ca80b0b359f725dd916f4d58a3319ff077cb  .claude/god/decide/decision_gate.py
 ba4625cd3a2c075470f8d87204f423b20d743e0254fdda594a540a98cab87e9a  .claude/god/decide/decision_gate.py
 cebb7cbd5df0609daddc9e95b79374414daf83b885de879ff65ee207a7bf4a92  .claude/god/decide/decision_gate.py
+e27067fe0207fe267bebb1923b1dfae5bbdfe27fdccaa8f2cef9c2928156f0b0  .claude/god/decide/decision_gate.py
 4f6b6e85f32a422469d18c41b81efdc73efbe37006f6d6b609c9a143e75ebfe1  .claude/god/decide/laya_decision.py
 ecb3abe4b5f044640efd422408d8c621ec070fbcb1b2064b29313b82fc1b1a58  .claude/god/decide/laya_decision.py
 1f7125609004c8f7bc043761527ae6b15161100b5d33f78b41b017c30d6f02f4  .claude/god/decide/readiness.py
@@ -62,6 +63,7 @@ f96c90e441add6561ae422fccb1689311f87dc41cc34ce6550776689a49f26eb  .claude/skills
 885b1c6e9346c322d4895547d033509407a6b4422b99fc4ff2ca1df3f759e584  .claude/skills/refresh-skeleton/scripts/skeleton.py
 aea35e2c852867baebdd083f1321fc008316ce0bb1c585916c0fa14b46ec1e6e  .claude/skills/refresh-skeleton/scripts/skeleton.py
 b08ea3e8e4236e7bf8da870c6176f9d4430c9805b8eac26a263bf130c14fdd26  .claude/skills/refresh-skeleton/scripts/skeleton.py
+bd06f37be49f54b27438107fe4384ee5ef00870373a13d5fb892dc0076c57b6d  .claude/skills/refresh-skeleton/scripts/skeleton.py
 e6d585b8ff3f58f2e57cc21aac199172c47d0b7d3e0577b6d6752b72928df6b2  .claude/skills/second-opinion/SKILL.md
 79d319fea74a3c6b7e70c5f2deb32058167cc972e65e01d056d2cd87acabb654  .claude/skills/start-task/SKILL.md
 ab43ce80f7955cfa7c87d01e55155fe440e9be7ee61b517149903879024922e4  .claude/skills/start-task/SKILL.md
