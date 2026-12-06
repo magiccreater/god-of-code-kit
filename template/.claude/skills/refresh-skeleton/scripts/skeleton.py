@@ -540,6 +540,7 @@ def build(root, max_chars, includes, engine_name, part_dir="skeleton", taken=())
 # In the part folder, one manifest per output (".skeleton-files-skeleton.md.list"): the files that output wrote,
 # so its cleanup touches only those, even if another output ever shares the folder.
 MANIFEST_PREFIX = ".skeleton-files-"
+CREATED_PART_DIR = ".created-directory"
 
 
 class Names:
@@ -728,7 +729,7 @@ def group_areas(per_file, max_chars, stamp, depth=2, max_depth=5):
     out = []
     for name, items in groups.items():
         too_big = len(area_text(name, items, stamp, True)) > max_chars
-        if too_big and depth < max_depth and len({area_key(i[0], depth + 1) for i in items}) > 1:
+        if too_big and depth < max_depth and any(area_key(i[0], depth + 1) != name for i in items):
             out += pack(group_areas(items, max_chars, stamp, depth + 1, max_depth), name, max_chars, stamp)
         else:
             out.append((name, items, None))
@@ -799,10 +800,11 @@ def manifest_path(part_dir, out):
 def read_manifest(part_dir, out):
     try:
         with open(manifest_path(part_dir, out), encoding="utf-8") as fh:
-            return [ln.strip() for ln in fh if ln.strip() and "/" not in ln and "\\" not in ln
-                    and not ln.startswith(".")]
+            parts = {line.strip() for line in fh}
+            return {name for name in parts if name and "/" not in name and "\\" not in name
+                    and not name.startswith(".")}, CREATED_PART_DIR in parts
     except OSError:
-        return []
+        return set(), False
 
 
 def main():
@@ -816,7 +818,7 @@ def main():
     root = os.path.abspath(a.root)
     out = os.path.abspath(a.out or os.path.join(root, ".ai", "context", "skeleton.md"))
     part_dir = part_dir_for(out)
-    ours = set(read_manifest(part_dir, out))
+    ours, owns_dir = read_manifest(part_dir, out)
     # files in the part folder that this output did not write (notes, another tool's files) are never touched
     foreign = [f for f in os.listdir(part_dir) if f not in ours] if os.path.isdir(part_dir) else []
     files, nfiles, nentries, mode, engines = build(root, a.max_chars, [i.strip("./") for i in a.include],
@@ -829,19 +831,26 @@ def main():
         except OSError:
             pass
     if parts:
-        os.makedirs(part_dir, exist_ok=True)
+        try:
+            os.mkdir(part_dir)
+            owns_dir = True
+        except FileExistsError:
+            if not os.path.isdir(part_dir):
+                raise
         for name, text in parts.items():
             with open(os.path.join(part_dir, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
         with open(manifest_path(part_dir, out), "w", encoding="utf-8") as fh:
+            if owns_dir:
+                fh.write(CREATED_PART_DIR + "\n")
             fh.write("".join(n + "\n" for n in sorted(parts)))
     elif ours:
         try:
             os.remove(manifest_path(part_dir, out))
         except OSError:
             pass
-    if os.path.isdir(part_dir) and not os.listdir(part_dir):
-        os.rmdir(part_dir)
+        if owns_dir and os.path.isdir(part_dir) and not os.listdir(part_dir):
+            os.rmdir(part_dir)
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(files[None])
     total = sum(len(t) for t in files.values())
